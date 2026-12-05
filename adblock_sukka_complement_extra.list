@@ -1,21 +1,17 @@
-# Title: Ad-Block complement to Sukka - extra rules (Surge RULE-SET)
-# Description: URL-REGEX / USER-AGENT / PROCESS-NAME / PROTOCOL rules.
-#              Surge does not allow these types in the pre-matching phase,
-#              so they are kept in a separate set.
-# Last modified: 25 Nov 2026 00:57 UTC
+# Complement HTTP and other normal-phase rules
 # Usage: RULE-SET,https://raw.githubusercontent.com/TommyChen0515/jubilant-giggle/main/adblock_sukka_complement_extra.list,REJECT
-# MITM hostnames for the URL-REGEX rules: adblock_sukka_complement_mitm.sgmodule
-# Entries: URL-REGEX: 11
-# Number of entries: 11
-#
-URL-REGEX,^https?:\/\/.+?\.beacon\.qq\.com
-URL-REGEX,^https?:\/\/.+?\.l\.qq\.com
-URL-REGEX,^https?:\/\/\w+\.gdt\.qq\.com
-URL-REGEX,^https?:\/\/ad\d\.sina\.com
-URL-REGEX,^https?:\/\/ad\d\.sina\.com.cn
-URL-REGEX,^https?:\/\/cdn-1rtb\.caiyunapp\.com/creative/.*$
-URL-REGEX,^https?:\/\/d\d.sinaimg.cn
-URL-REGEX,^https?:\/\/goblin\.hupu\.com/[^/]+/[^/]+\/interfaceAd\/
-URL-REGEX,^https?:\/\/sa\d\.tuisong\.baidu\.com
-URL-REGEX,^https?:\/\/sax\w?\.sina\.com\.cn
-URL-REGEX,^https?:\/\/update\.pan\.baidu\.com\/statistics
+# Load without pre-matching. HTTPS URL rules require MITM for their hosts.
+# Number of entries: 12
+
+AND,((NOT,((DOMAIN-SUFFIX,trade-acs.m.taobao.com))),(AND,((USER-AGENT,Frodo*),(IP-CIDR,119.29.29.29/32,no-resolve))))
+AND,((NOT,((DOMAIN-SUFFIX,trade-acs.m.taobao.com))),(URL-REGEX,^https?://.+?\.beacon\.qq\.com))
+AND,((NOT,((DOMAIN-SUFFIX,trade-acs.m.taobao.com))),(URL-REGEX,^https?://.+?\.l\.qq\.com))
+AND,((NOT,((DOMAIN-SUFFIX,trade-acs.m.taobao.com))),(URL-REGEX,^https?://\w+\.gdt\.qq\.com))
+AND,((NOT,((DOMAIN-SUFFIX,trade-acs.m.taobao.com))),(URL-REGEX,^https?://ad\d\.sina\.com))
+AND,((NOT,((DOMAIN-SUFFIX,trade-acs.m.taobao.com))),(URL-REGEX,^https?://ad\d\.sina\.com.cn))
+AND,((NOT,((DOMAIN-SUFFIX,trade-acs.m.taobao.com))),(URL-REGEX,^https?://cdn-1rtb\.caiyunapp\.com/creative/.*$))
+AND,((NOT,((DOMAIN-SUFFIX,trade-acs.m.taobao.com))),(URL-REGEX,^https?://d\d.sinaimg.cn))
+AND,((NOT,((DOMAIN-SUFFIX,trade-acs.m.taobao.com))),(URL-REGEX,^https?://goblin\.hupu\.com/[^/]+/[^/]+/interfaceAd/))
+AND,((NOT,((DOMAIN-SUFFIX,trade-acs.m.taobao.com))),(URL-REGEX,^https?://sa\d\.tuisong\.baidu\.com))
+AND,((NOT,((DOMAIN-SUFFIX,trade-acs.m.taobao.com))),(URL-REGEX,^https?://sax\w?\.sina\.com\.cn))
+AND,((NOT,((DOMAIN-SUFFIX,trade-acs.m.taobao.com))),(URL-REGEX,^https?://update\.pan\.baidu\.com/statistics))
