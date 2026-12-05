@@ -4,6 +4,14 @@ on:
   schedule:
     - cron: '23 */2 * * *'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Commit and push the generated files
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
 
 concurrency:
   group: surge-adblock-update
@@ -13,156 +21,43 @@ jobs:
   update-rules:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-
-    permissions:
-      contents: write
+    env:
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      RAW_BASE: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.event.repository.default_branch }}
 
     steps:
-      - name: Checkout Repository
+      - name: Check out selected branch
         uses: actions/checkout@v5
 
-      # ------------------------------------------------------------------
-      # Step 1: download every upstream ruleset (each with mirrors).
-      # Any source that fails all mirrors aborts the run; published files
-      # are left untouched.
-      # ------------------------------------------------------------------
-      - name: Download (with fallbacks) all upstream rulesets
-        id: download
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Download, validate and build
+        run: python3 scripts/build_rules.py --fetch
+
+      - name: Show generated changes
+        run: git status --short
+
+      - name: Commit and push generated files
+        if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch' && (github.event_name == 'schedule' || inputs.publish)
+        shell: bash
         run: |
           set -euo pipefail
-          mkdir -p cache
-          UA="Mozilla/5.0 (GitHub Actions; Surge ad-block ruleset builder)"
-
-          fetch() {
-            local key="$1" file="$2" min="$3"
-            shift 3
-            local url n
-            for url in "$@"; do
-              echo "::group::$key <- $url"
-              rm -f dl.tmp
-              if curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
-                    --connect-timeout 15 --max-time 300 --compressed \
-                    -A "$UA" "$url" -o dl.tmp; then
-                if head -c 4096 dl.tmp | grep -qiE '<(!doctype|html|head|body)'; then
-                  echo "WARN: $key: got an HTML error page, trying next mirror"
-                else
-                  n=$(grep -cE '^[[:space:]]*[^#[:space:]/;]' dl.tmp || true)
-                  if [ "${n:-0}" -ge "$min" ]; then
-                    mv dl.tmp "cache/$file"
-                    printf '%s\n' "$url" > "cache/$file.src"
-                    echo "OK: $key: ${n} entries ($url)"
-                    echo "::endgroup::"
-                    return 0
-                  fi
-                  echo "WARN: $key: only ${n} entries (minimum $min), trying next mirror"
-                fi
-              else
-                echo "WARN: $key: download failed, trying next mirror"
-              fi
-              echo "::endgroup::"
-            done
-            echo "::error::$key: all mirrors failed - keeping existing rulesets unchanged"
-            return 1
-          }
-
-          # HaGeZi Ultimate
-          fetch "HaGeZi Ultimate" hagezi.txt 100000 \
-            "https://hagezi-mirror.dnsbunker.org/wildcard/ultimate-onlydomains.txt" \
-            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/ultimate-onlydomains.txt" \
-            "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/ultimate-onlydomains.txt" \
-            "https://codeberg.org/hagezi/mirror2/raw/branch/main/dns-blocklists/wildcard/ultimate-onlydomains.txt" \
-            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/ultimate-onlydomains.txt"
-
-          # (b) blackmatrix7
-          fetch "blackmatrix7 Advertising_All" blackmatrix.list 100000 \
-            "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/refs/heads/master/rule/Surge/Advertising/Advertising_All.list" \
-            "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Surge/Advertising/Advertising_All.list" \
-            "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Surge/Advertising/Advertising_All.list"
-
-          # (c) mickeu supplement
-          fetch "mickeu Advertising_Supplement" mickeu.list 10 \
-            "https://raw.githubusercontent.com/mickeu/surge/refs/heads/main/Rulesets/Advertising_Supplement.list" \
-            "https://raw.githubusercontent.com/mickeu/surge/main/Rulesets/Advertising_Supplement.list" \
-            "https://cdn.jsdelivr.net/gh/mickeu/surge@main/Rulesets/Advertising_Supplement.list"
-
-          # (d) 217Heidai
-          fetch "217heidai adblocksurge" heidai.txt 30000 \
-            "https://github.com/217heidai/adblockfilters/releases/download/rule/adblocksurge.list" \
-            "https://gh-proxy.com/https://github.com/217heidai/adblockfilters/releases/download/rule/adblocksurge.list" \
-            "https://ghfast.top/https://github.com/217heidai/adblockfilters/releases/download/rule/adblocksurge.list"
-
-          # (a) Sukka
-          fetch "Sukka reject (domainset)" sukka_ds_reject.conf 80000 \
-            "https://ruleset.skk.moe/List/domainset/reject.conf" \
-            "https://ruleset-mirror.skk.moe/List/domainset/reject.conf" \
-            "https://cdn.jsdelivr.net/gh/SukkaLab/ruleset.skk.moe@master/List/domainset/reject.conf"
-          fetch "Sukka reject_extra (domainset)" sukka_ds_extra.conf 40000 \
-            "https://ruleset.skk.moe/List/domainset/reject_extra.conf" \
-            "https://ruleset-mirror.skk.moe/List/domainset/reject_extra.conf" \
-            "https://cdn.jsdelivr.net/gh/SukkaLab/ruleset.skk.moe@master/List/domainset/reject_extra.conf"
-          fetch "Sukka reject (non_ip)" sukka_nonip_reject.conf 50 \
-            "https://ruleset.skk.moe/List/non_ip/reject.conf" \
-            "https://ruleset-mirror.skk.moe/List/non_ip/reject.conf" \
-            "https://cdn.jsdelivr.net/gh/SukkaLab/ruleset.skk.moe@master/List/non_ip/reject.conf"
-          fetch "Sukka reject (url-regex)" sukka_nonip_urlregex.conf 30 \
-            "https://ruleset.skk.moe/List/non_ip/reject-url-regex.conf" \
-            "https://ruleset-mirror.skk.moe/List/non_ip/reject-url-regex.conf" \
-            "https://cdn.jsdelivr.net/gh/SukkaLab/ruleset.skk.moe@master/List/non_ip/reject-url-regex.conf"
-          fetch "Sukka reject-no-drop" sukka_nonip_nodrop.conf 5 \
-            "https://ruleset.skk.moe/List/non_ip/reject-no-drop.conf" \
-            "https://ruleset-mirror.skk.moe/List/non_ip/reject-no-drop.conf" \
-            "https://cdn.jsdelivr.net/gh/SukkaLab/ruleset.skk.moe@master/List/non_ip/reject-no-drop.conf"
-          fetch "Sukka reject-drop" sukka_nonip_drop.conf 5 \
-            "https://ruleset.skk.moe/List/non_ip/reject-drop.conf" \
-            "https://ruleset-mirror.skk.moe/List/non_ip/reject-drop.conf" \
-            "https://cdn.jsdelivr.net/gh/SukkaLab/ruleset.skk.moe@master/List/non_ip/reject-drop.conf"
-          fetch "Sukka reject (ip)" sukka_ip_reject.conf 100 \
-            "https://ruleset.skk.moe/List/ip/reject.conf" \
-            "https://ruleset-mirror.skk.moe/List/ip/reject.conf" \
-            "https://cdn.jsdelivr.net/gh/SukkaLab/ruleset.skk.moe@master/List/ip/reject.conf"
-
-          HAGEZI_VERSION=$(grep -m1 -i '^# Version:' cache/hagezi.txt \
-                             | sed 's/^# Version:[[:space:]]*//I' | tr -d '\r' || true)
-          HAGEZI_VERSION="${HAGEZI_VERSION:-unknown}"
-          HAGEZI_SRC_URL=$(cat cache/hagezi.txt.src 2>/dev/null || echo "-")
-          HAGEZI_SRC_NAME=$(printf '%s' "$HAGEZI_SRC_URL" | sed -E 's#^https?://([^/]+)/.*$#\1#')
-          HAGEZI_SRC_NAME="${HAGEZI_SRC_NAME:-mirror}"
-
-          {
-            echo "version=$HAGEZI_VERSION"
-            echo "src_name=$HAGEZI_SRC_NAME"
-            echo "src_url=$HAGEZI_SRC_URL"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Build rulesets
-        id: build
-        env:
-          HAGEZI_VERSION:  ${{ steps.download.outputs.version }}
-          HAGEZI_SRC_NAME: ${{ steps.download.outputs.src_name }}
-          HAGEZI_SRC_URL:  ${{ steps.download.outputs.src_url }}
-          RAW_BASE: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.event.repository.default_branch }}
-        run: python3 scripts/build_rules.py
-
-      - name: Commit and Push Changes
-        if: steps.build.outputs.changed == 'true'
-        run: |
-          set -euo pipefail
-          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git config --local user.name "github-actions[bot]"
-
-          git add -A
-
+          git add -A -- cache/
+          for path in hagezi_ultimate.list adblock_merged.list \
+            adblock_sukka_complement.list adblock_sukka_complement_extra.list \
+            adblock_sukka_complement_mitm.sgmodule; do
+            if [[ -f "$path" ]] || git ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
+              git add -A -- "$path"
+            fi
+          done
           if git diff --cached --quiet; then
-            echo "No changes, nothing to push."
+            echo 'No changes to publish.'
             exit 0
           fi
-
-          git commit -m "Auto-update Surge ad-block rulesets - HaGeZi ${{ steps.build.outputs.version }} - merged ${{ steps.build.outputs.merged_count }} - complement ${{ steps.build.outputs.complement_count }} ($(date -u +'%Y-%m-%d %H:%M UTC'))"
-
-          for i in 1 2 3; do
-            git pull --rebase && git push && { echo "Rules updated and pushed!"; exit 0; }
-            echo "Push attempt $i failed, retrying in 10s..."
-            sleep 10
-          done
-          echo "::error::Failed to push after 3 attempts."
-          exit 1
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Auto-update Surge ad-block rulesets'
+          git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"
