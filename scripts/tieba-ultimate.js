@@ -3,10 +3,13 @@
  * 处理：/c/f/excellent/personalized?…（首页「推荐」信息流，protobuf）
  *
  * 不依赖任何 protobuf 描述文件：直接在 wire 层（protobuf 二进制）上做字段取舍。
- *   data.2  (threadList) — 丢弃广告帖：含 brandLotteryAd / ad_show_type 标记；
+ *   data.2  (threadList) — 丢弃广告帖：
+ *                             ① 含 brandLotteryAd / ad_show_type 标记（12-26 品牌抽奖帖）
+ *                             ② field 234 的 kv 里 card_type=jointGame（12-28 联名游戏推广帖，
+ *                                例：三国志王道天下 / 白银之城）
  *                          保留 贴吧 Lite 的规则（ala_info 字段 113 = 直播广告帖，
  *                          hideVideoPost 开启时丢弃 video_info 字段 79 = 视频帖）
- *   data.27 (feed list)  — 丢弃推广位（「三国志王道天下吧」品牌抽奖卡 brandLotteryAd）
+ *   data.27 (feed list)  — 丢弃推广位（品牌抽奖卡 brandLotteryAd / card_type=jointGame）
  *   data.9  (bannerList) — 丢弃推荐页顶部 afd banner 广告
  *   data.17 (liveAnswer) — 直播 banner 广告，整条删除
  *
@@ -18,6 +21,10 @@
 
   // 广告标记（只在广告帖 / 推广位里出现；普通帖、普通信息流卡没有）
   var AD_TOKENS = [bytesOf("brandLotteryAd"), bytesOf("ad_show_type")];
+
+  // 广告 card_type（12-28 新花样的 kv：card_type=jointGame = 联名游戏推广帖；
+  // 普通帖是 card_type=normal）
+  var AD_CARD_TYPES = ["jointGame"];
 
   // ————————————————————————————————————————————————
   // 小工具
@@ -47,6 +54,56 @@
       if (contains(buf, from, to, AD_TOKENS[i])) return true;
     }
     return false;
+  }
+
+  // 纯 ASCII 比对（card_type 的 key / value 都是 ASCII，无需 UTF-8 解码器）
+  function asciiEq(buf, from, to, s) {
+    if (to - from !== s.length) return false;
+    for (var i = 0; i < s.length; i++) {
+      if (buf[from + i] !== s.charCodeAt(i)) return false;
+    }
+    return true;
+  }
+
+  // 一个 kv 子消息 {1: key, 2: value} 是否 card_type=<广告类型>（如 jointGame）
+  function isAdCardKv(buf, sf) {
+    if (sf.wire !== 2) return false;
+    var kv = tryParse(buf, sf.vs, sf.ve);
+    if (!kv) return false;
+    var k = null, v = null;
+    for (var i = 0; i < kv.length; i++) {
+      if (kv[i].wire !== 2) continue;
+      if (kv[i].no === 1) k = kv[i];
+      else if (kv[i].no === 2) v = kv[i];
+    }
+    if (!k || !v) return false;
+    if (!asciiEq(buf, k.vs, k.ve, "card_type")) return false;
+    for (var j = 0; j < AD_CARD_TYPES.length; j++) {
+      if (asciiEq(buf, v.vs, v.ve, AD_CARD_TYPES[j])) return true;
+    }
+    return false;
+  }
+
+  // 浅层递归找 card_type=jointGame 的 kv（thread: 顶层 field 234；feed 卡: 嵌在 field 2/7 里）
+  function hasAdCardType(buf, from, to, depth) {
+    var fs = tryParse(buf, from, to);
+    if (!fs) return false;
+    for (var i = 0; i < fs.length; i++) {
+      var f = fs[i];
+      if (f.wire !== 2) continue;
+      if (isAdCardKv(buf, f)) return true;
+      if (depth > 0 && hasAdCardType(buf, f.vs, f.ve, depth - 1)) return true;
+    }
+    return false;
+  }
+
+  // parse() 遇到非 protobuf 字节会抛（varint eof 等）→ 递归探针用这个安全版
+  function tryParse(buf, from, to) {
+    try {
+      return parse(buf, from, to);
+    } catch (e) {
+      return null;
+    }
   }
 
   // 读 varint → [value, nextPos]
@@ -147,6 +204,7 @@
       var sf = sub[i];
       if (sf.no === 113) return true; // ala_info：直播广告帖
       if (sf.no === 79 && opts.hideVideoPost) return true; // video_info：视频帖
+      if (sf.no === 234 && isAdCardKv(buf, sf)) return true; // card_type=jointGame：联名游戏推广帖
     }
     return false;
   }
@@ -165,7 +223,7 @@
       var sf = sub[i];
       if (sf.wire === 2 && sf.no === 1) {
         total++;
-        if (hasAdToken(buf, sf.vs, sf.ve)) {
+        if (hasAdToken(buf, sf.vs, sf.ve) || hasAdCardType(buf, sf.vs, sf.ve, 3)) {
           dropped++;
           continue;
         }
