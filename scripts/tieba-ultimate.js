@@ -3,15 +3,18 @@
  * 处理：/c/f/excellent/personalized?…（首页「推荐」信息流，protobuf）
  *
  * 不依赖任何 protobuf 描述文件：直接在 wire 层（protobuf 二进制）上做字段取舍。
- *   data.2  (threadList) — 丢弃广告帖：
- *                             ① 含 brandLotteryAd / ad_show_type 标记（12-26 品牌抽奖帖）
- *                             ② field 234 的 kv 里 card_type=jointGame（12-28 联名游戏推广帖，
- *                                例：三国志王道天下 / 白银之城）
- *                          保留 贴吧 Lite 的规则（ala_info 字段 113 = 直播广告帖，
- *                          hideVideoPost 开启时丢弃 video_info 字段 79 = 视频帖）
- *   data.27 (feed list)  — 丢弃推广位（品牌抽奖卡 brandLotteryAd / card_type=jointGame）
- *   data.9  (bannerList) — 丢弃推荐页顶部 afd banner 广告
+ *   data.2  (threadList) — 丢弃广告帖（受「隐藏推荐页…」开关控制）：
+ *                             ① 抽奖帖：含 brandLotteryAd / ad_show_type 标记，或 field 249 / thread_type 76
+ *                             ② 联名游戏推广帖：field 234 的 kv card_type=jointGame（三国志 / 白银之城）
+ *                             ③ ala_info(113) 直播广告帖永远删；hideVideoPost 时 video_info(79) 视频帖也删
+ *   data.27 (feed list)  — 丢弃推广位：抽奖卡 brandLotteryAd、jointGame 卡、
+ *                          「你可能感兴趣的吧」(recommend_forum)、实时热点 (hot_card)（按各自开关）
+ *   data.9  (bannerList) — 丢弃推荐页顶部 afd banner 广告（blockPromo）
  *   data.17 (liveAnswer) — 直播 banner 广告，整条删除
+ *
+ * 开关（$argument 来自模块参数；TiebaConfig 里 app 设置页存的优先，同上游）：
+ *   blockPromo（本模块总闸，管 data.9 / data.27 / data.17）
+ *   hideVideoPost / hideLotteryPost / hideGamePromo / hideInterestForum / hideHotCard
  *
  * 输出：$done({body: Uint8Array}) 或 $done({}) 原样放行。
  */
@@ -22,9 +25,11 @@
   // 广告标记（只在广告帖 / 推广位里出现；普通帖、普通信息流卡没有）
   var AD_TOKENS = [bytesOf("brandLotteryAd"), bytesOf("ad_show_type")];
 
-  // 广告 card_type（12-28 新花样的 kv：card_type=jointGame = 联名游戏推广帖；
-  // 普通帖是 card_type=normal）
+  // 广告 card_type（kv: {1:"card_type", 2:"jointGame"}）：联名游戏推广帖；普通帖是 normal
   var AD_CARD_TYPES = ["jointGame"];
+
+  // 实时热点卡（feed item type = field 1）
+  var HOT_CARD_TYPES = ["hot_card", "multi_thread_card"];
 
   // ————————————————————————————————————————————————
   // 小工具
@@ -84,19 +89,6 @@
     return false;
   }
 
-  // 浅层递归找 card_type=jointGame 的 kv（thread: 顶层 field 234；feed 卡: 嵌在 field 2/7 里）
-  function hasAdCardType(buf, from, to, depth) {
-    var fs = tryParse(buf, from, to);
-    if (!fs) return false;
-    for (var i = 0; i < fs.length; i++) {
-      var f = fs[i];
-      if (f.wire !== 2) continue;
-      if (isAdCardKv(buf, f)) return true;
-      if (depth > 0 && hasAdCardType(buf, f.vs, f.ve, depth - 1)) return true;
-    }
-    return false;
-  }
-
   // parse() 遇到非 protobuf 字节会抛（varint eof 等）→ 递归探针用这个安全版
   function tryParse(buf, from, to) {
     try {
@@ -104,6 +96,27 @@
     } catch (e) {
       return null;
     }
+  }
+
+  // 在一层 fields 里找第一个 no 匹配的字段（找不到返回 null）
+  function fieldOf(fs, no) {
+    if (!fs) return null;
+    for (var i = 0; i < fs.length; i++) {
+      if (fs[i].no === no) return fs[i];
+    }
+    return null;
+  }
+
+  // 下钻：在字段 f 的 length-delimited 负载里找 no 子字段
+  function descend(buf, f, no) {
+    if (!f || f.wire !== 2) return null;
+    var sub = tryParse(buf, f.vs, f.ve);
+    return sub ? fieldOf(sub, no) : null;
+  }
+
+  // 字段 f 的负载是否恰好等于 ASCII 串 s
+  function asciiField(buf, f, s) {
+    return !!f && f.wire === 2 && asciiEq(buf, f.vs, f.ve, s);
   }
 
   // 读 varint → [value, nextPos]
@@ -197,14 +210,64 @@
 
   // 单条 threadList 帖：返回 true = 丢弃
   function dropThread(buf, f, opts) {
-    if (hasAdToken(buf, f.vs, f.ve)) return true; // 品牌抽奖广告帖 (brandLotteryAd)
+    // ① 品牌抽奖帖（brandLotteryAd / ad_show_type 标记）— 由「隐藏推荐页抽奖帖」控制
+    if (opts.hideLotteryPost && hasAdToken(buf, f.vs, f.ve)) return true;
     var sub = parse(buf, f.vs, f.ve);
     if (!sub) return false; // 解析不了就保留，宁可不改
     for (var i = 0; i < sub.length; i++) {
       var sf = sub[i];
-      if (sf.no === 113) return true; // ala_info：直播广告帖
+      if (sf.no === 113) return true; // ala_info：直播广告帖（始终删）
       if (sf.no === 79 && opts.hideVideoPost) return true; // video_info：视频帖
-      if (sf.no === 234 && isAdCardKv(buf, sf)) return true; // card_type=jointGame：联名游戏推广帖
+      if (opts.hideLotteryPost) {
+        if (sf.no === 249) return true; // 抽奖帖标记（上游 12-28 同款）
+        if (sf.no === 26 && sf.wire === 0) {
+          var tv = readVarint(buf, sf.vs, sf.ve);
+          if (tv[0] === 76) return true; // thread_type 76 = 抽奖/活动帖
+        }
+      }
+      if (opts.hideGamePromo && sf.no === 234 && isAdCardKv(buf, sf)) return true; // card_type=jointGame：联名游戏推广帖
+    }
+    return false;
+  }
+
+  // data.27 里的一个信息流卡（field 1 item）是否广告/推广卡
+  function feedItemIsAd(buf, sf, opts) {
+    if (opts.hideLotteryPost && hasAdToken(buf, sf.vs, sf.ve)) return true; // brandLotteryAd / ad_show_type 兜底
+    var fs = tryParse(buf, sf.vs, sf.ve);
+    if (!fs) return false;
+    var t = fieldOf(fs, 1); // 卡片类型字符串
+    if (!t || t.wire !== 2) return false;
+
+    // 实时热点卡（hot_card / multi_thread_card）
+    if (opts.hideHotCard) {
+      for (var h = 0; h < HOT_CARD_TYPES.length; h++) {
+        if (asciiField(buf, t, HOT_CARD_TYPES[h])) return true;
+      }
+    }
+    // 「你可能感兴趣的吧」：type=sideway_vertical，field15.4.1 == "recommend_forum"
+    if (opts.hideInterestForum && asciiField(buf, t, "sideway_vertical")) {
+      var l4 = descend(buf, fieldOf(fs, 15), 4);
+      var l1 = descend(buf, l4, 1);
+      if (asciiField(buf, l1, "recommend_forum")) return true;
+    }
+    // 普通 feed 卡：field2 里 field7 的 kv 有 card_type=brandLotteryAd / jointGame
+    if (asciiField(buf, t, "feed")) {
+      var p2 = fieldOf(fs, 2);
+      if (p2 && p2.wire === 2) {
+        var ffs = tryParse(buf, p2.vs, p2.ve);
+        if (ffs) {
+          for (var i = 0; i < ffs.length; i++) {
+            if (ffs[i].no !== 7 || ffs[i].wire !== 2) continue;
+            var kv = tryParse(buf, ffs[i].vs, ffs[i].ve);
+            var k = fieldOf(kv, 1);
+            var v = fieldOf(kv, 2);
+            if (!k || !v || k.wire !== 2 || v.wire !== 2) continue;
+            if (!asciiEq(buf, k.vs, k.ve, "card_type")) continue;
+            if (opts.hideLotteryPost && asciiEq(buf, v.vs, v.ve, "brandLotteryAd")) return true;
+            if (opts.hideGamePromo && asciiEq(buf, v.vs, v.ve, "jointGame")) return true;
+          }
+        }
+      }
     }
     return false;
   }
@@ -213,7 +276,7 @@
   //   false            → 没改动
   //   null             → 整个 field 27 删除（全是广告）
   //   Uint8Array       → 重建后的 field 27
-  function filterFeedList(buf, f) {
+  function filterFeedList(buf, f, opts) {
     var sub = parse(buf, f.vs, f.ve);
     if (!sub) return false;
     var kept = [];
@@ -223,7 +286,7 @@
       var sf = sub[i];
       if (sf.wire === 2 && sf.no === 1) {
         total++;
-        if (hasAdToken(buf, sf.vs, sf.ve) || hasAdCardType(buf, sf.vs, sf.ve, 3)) {
+        if (feedItemIsAd(buf, sf, opts)) {
           dropped++;
           continue;
         }
@@ -301,7 +364,7 @@
       if (f.wire === 2 && f.no === 27) {
         // 信息流卡 / 推广位
         if (opts.blockPromo) {
-          var r = filterFeedList(buf, f);
+          var r = filterFeedList(buf, f, opts);
           if (r === null) {
             changed = true;
             continue;
@@ -365,19 +428,31 @@
     if (buf instanceof ArrayBuffer) buf = new Uint8Array(buf);
     if (!(buf instanceof Uint8Array)) buf = new Uint8Array(buf);
 
-    var opts = { blockPromo: 1, hideVideoPost: 0 };
+    var opts = {
+      blockPromo: 1,
+      hideVideoPost: 0,
+      hideLotteryPost: 1,
+      hideGamePromo: 1,
+      hideInterestForum: 1,
+      hideHotCard: 1,
+    };
     try {
       var arg = JSON.parse($argument || "{}");
-      if ("blockPromo" in arg) opts.blockPromo = arg.blockPromo ? 1 : 0;
-      if ("hideVideoPost" in arg) opts.hideVideoPost = arg.hideVideoPost ? 1 : 0;
+      var argKeys = ["blockPromo", "hideVideoPost", "hideLotteryPost", "hideGamePromo", "hideInterestForum", "hideHotCard"];
+      for (var ai = 0; ai < argKeys.length; ai++) {
+        if (argKeys[ai] in arg) opts[argKeys[ai]] = arg[argKeys[ai]] ? 1 : 0;
+      }
     } catch (e) {
       /* ignore */
     }
     try {
-      // 贴吧 Lite 的「设置」页（tbpure/settings → json.js）把开关写在这个 key 里；
-      // 若用户改过「屏蔽推荐页视频帖」，以它为准。
+      // 贴吧 Lite 的「设置」页（tbpure/settings → settings.js）把开关写在这个 key 里；
+      // app 里保存的设置优先于模块参数（与上游 proto.js 一致）。
       var cfg = JSON.parse($persistentStore.read("TiebaConfig") || "{}");
-      if ("hideVideoPost" in cfg) opts.hideVideoPost = cfg.hideVideoPost ? 1 : 0;
+      var cfgKeys = ["hideVideoPost", "hideLotteryPost", "hideGamePromo", "hideInterestForum", "hideHotCard"];
+      for (var ci = 0; ci < cfgKeys.length; ci++) {
+        if (cfgKeys[ci] in cfg) opts[cfgKeys[ci]] = cfg[cfgKeys[ci]] ? 1 : 0;
+      }
     } catch (e) {
       /* ignore */
     }
@@ -394,8 +469,16 @@
         out.length +
         " bytes (promo=" +
         opts.blockPromo +
-        ", hideVideo=" +
+        ", video=" +
         opts.hideVideoPost +
+        ", lottery=" +
+        opts.hideLotteryPost +
+        ", game=" +
+        opts.hideGamePromo +
+        ", forum=" +
+        opts.hideInterestForum +
+        ", hot=" +
+        opts.hideHotCard +
         ")"
     );
     $done({ body: out });
