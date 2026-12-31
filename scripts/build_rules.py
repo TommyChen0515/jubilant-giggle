@@ -2,7 +2,7 @@
 """Fetch public filters and build the repository's Surge subscriptions.
 
 Run from the repository root: python3 scripts/build_rules.py --fetch
-Without --fetch, use the eleven snapshots already in cache/.
+Without --fetch, use the thirteen snapshots already in cache/.
 """
 
 import argparse
@@ -31,6 +31,7 @@ SOURCES = (
         "https://hagezi-mirror.dnsbunker.org/wildcard/ultimate-onlydomains.txt",
         "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/ultimate-onlydomains.txt",
     )),
+    # blackmatrix7/ios_rule_script is archived; its last snapshot stays for the tail it alone covers.
     ("blackmatrix.list", "rule", 100000, (
         "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Surge/Advertising/Advertising_All.list",
         "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Surge/Advertising/Advertising_All.list",
@@ -44,6 +45,12 @@ SOURCES = (
         "https://gh-proxy.com/https://github.com/217heidai/adblockfilters/releases/download/rule/adblocksurge.list",
         "https://ghfast.top/https://github.com/217heidai/adblockfilters/releases/download/rule/adblocksurge.list",
     )),
+    ("magicrule_advertising.list", "rule", 200000, (
+        "https://magicrule.pages.dev/data/_shared/artifacts/Advertising_rules_92f7f17d8451b74a.list",
+    )),
+    ("magicrule_privacy.list", "rule", 30000, (
+        "https://magicrule.pages.dev/data/_shared/artifacts/Privacy_rules_d4203291780c2be4.list",
+    )),
 ) + tuple(
     (name, kind, minimum, tuple(f"{url}/{path}.conf" for url in SUKKA_MIRRORS))
     for name, kind, minimum, path in (
@@ -56,6 +63,10 @@ SOURCES = (
         ("sukka_ip_reject.conf", "rule", 100, "ip/reject"),
     )
 )
+
+# Cloudflare occasionally rate limits the MagicRule host for plan quota reasons;
+# fall back to its cached snapshot instead of failing the whole build.
+SOFT_SOURCES = {"magicrule_advertising.list", "magicrule_privacy.list"}
 
 # Frozen entries from the retired supplement, previously tracked in this repo.
 # https://github.com/TommyChen0515/jubilant-giggle/blob/e2da428f5c2c873ddcc0ad96b4008fec24144b78/cache/mickeu.list
@@ -281,6 +292,17 @@ def fetch(directory, spec):
     raise ValueError(f"{name}: all sources failed\n" + "\n".join(errors))
 
 
+def fetch_or_cache(directory, spec):
+    try:
+        return fetch(directory, spec)
+    except ValueError:
+        name, kind, minimum, _ = spec
+        if name not in SOFT_SOURCES or not (CACHE / name).is_file():
+            raise
+        print(f"warning: {name}: all sources failed; reusing the cached snapshot", flush=True)
+        return read_filter(CACHE / name, kind, minimum)
+
+
 def covers_suffix(host, suffixes):
     return any(host[i + 1:] in suffixes for i, char in enumerate(host) if char == ".")
 
@@ -467,7 +489,8 @@ def rule_rows(rules):
 def build(directory, snapshots):
     for (name, *_), (rules, rows) in zip(SOURCES, snapshots, strict=True):
         print(f"{name}: {rows:,} rows, {len(rules):,} normalized rules", flush=True)
-    hagezi, blackmatrix, mickeu, heidai, *sukka = (rules for rules, _ in snapshots)
+    hagezi, blackmatrix, mickeu, heidai, magicrule_advertising, magicrule_privacy, *sukka = (
+        rules for rules, _ in snapshots)
     local = [Path(p.strip()) for p in os.environ.get("DEDUPE_FILES", "Adblock_Supplement.list").split(",")
              if p.strip()]
     for path in local:
@@ -500,7 +523,7 @@ def build(directory, snapshots):
     if omitted:
         print(f"{HAGEZI}: {omitted} IP or guarded rules require RULE-SET and appear in {MERGED} when applicable")
     legacy = {rule_line(line) for line in LEGACY_MICKEU}
-    merged = compact(hagezi | blackmatrix | mickeu | heidai | legacy)
+    merged = compact(hagezi | blackmatrix | mickeu | heidai | magicrule_advertising | magicrule_privacy | legacy)
     prior = Coverage(set().union(*sukka))
     complement = {r for r in merged if not prior.covers(r)}
     removed = len(merged) - len(complement)
@@ -520,7 +543,7 @@ def build(directory, snapshots):
         HAGEZI: subscription("HaGeZi Ultimate for Surge", "DOMAIN-SET", HAGEZI, hagezi_rows,
                              "Wildcard-domain edition with local exclusions applied.", version),
         MERGED: subscription("Merged ad-block rules for Surge", "RULE-SET", MERGED, rule_rows(merged),
-                             "HaGeZi Ultimate + blackmatrix7 Advertising_All + mickeu Ad-15w + 217heidai."),
+                             "HaGeZi Ultimate + blackmatrix7 Advertising_All + mickeu Ad-15w + 217heidai + MagicRule Advertising/Privacy."),
         MAIN: subscription("Complement to Sukka and local dedupe lists", "RULE-SET", MAIN, rule_rows(main),
                            "Place after the Sukka and local sets used for subtraction."),
         EXTRA: subscription("Complement HTTP and other normal-phase rules", "RULE-SET", EXTRA, rule_rows(extra),
@@ -551,7 +574,7 @@ def main():
         with TemporaryDirectory(prefix=".surge-inputs-", dir=".") as temp:
             directory = Path(temp)
             with ThreadPoolExecutor(max_workers=4) as pool:
-                snapshots = list(pool.map(lambda spec: fetch(directory, spec), SOURCES))
+                snapshots = list(pool.map(lambda spec: fetch_or_cache(directory, spec), SOURCES))
             build(directory, snapshots)
             CACHE.mkdir(exist_ok=True)
             for file in directory.iterdir():
