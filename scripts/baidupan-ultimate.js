@@ -354,26 +354,24 @@
 
   // ── getsyscfg 请求侧：把 bdnc_commerce_config_area 组的 cfg_version 归零，逼服务端重发该组
   //    （iOS 13.40.5 按组缓存配置；不归零的话 App 会一直用缓存里的旧游戏中心文案）
+  function zeroCommerceVersion(x) {
+    if (!x || x.indexOf('bdnc_commerce_config_area') < 0) return x;
+    // percent-encoded（URL query / 表单 body）
+    x = x.replace(/(bdnc_commerce_config_area%22%2C%22cfg_version%22%3A)\d+/g, function (m, p1) { return p1 + '0'; });
+    x = x.replace(/(%22cfg_version%22%3A)\d+(%2C%22cfg_category_key%22%3A%22bdnc_commerce_config_area%22)/g, function (m, p1, p3) { return p1 + '0' + p3; });
+    // raw JSON（两种键顺序）
+    x = x.replace(/("cfg_category_key"\s*:\s*"bdnc_commerce_config_area"\s*,\s*"cfg_version"\s*:\s*)\d+/g, function (m, p1) { return p1 + '0'; });
+    x = x.replace(/("cfg_version"\s*:\s*)\d+(\s*,\s*"cfg_category_key"\s*:\s*"bdnc_commerce_config_area")/g, function (m, p1, p3) { return p1 + '0' + p3; });
+    return x;
+  }
   function forceCommerceRefresh() {
     var u = $request.url || '';
     var b = (typeof $request.body === 'string' && $request.body) || '';
     var out = {};
-    var reEnc = /(bdnc_commerce_config_area%22%2C%22cfg_version%22%3A)(\d+)/g;
-    var reRaw = /("cfg_category_key"\s*:\s*"bdnc_commerce_config_area"\s*,\s*"cfg_version"\s*:\s*)(\d+)/g;
-    if (reEnc.test(u)) {
-      u = u.replace(reEnc, function (m, p1) { return p1 + '0'; });
-      out.url = u;
-    } else if (reRaw.test(u)) {
-      u = u.replace(reRaw, function (m, p1) { return p1 + '0'; });
-      out.url = u;
-    }
-    if (reEnc.test(b)) {
-      b = b.replace(reEnc, function (m, p1) { return p1 + '0'; });
-      out.body = b;
-    } else if (reRaw.test(b)) {
-      b = b.replace(reRaw, function (m, p1) { return p1 + '0'; });
-      out.body = b;
-    }
+    var nu = zeroCommerceVersion(u);
+    if (nu !== u) out.url = nu;
+    var nb = zeroCommerceVersion(b);
+    if (nb !== b) out.body = nb;
     return out;
   }
 
@@ -406,7 +404,8 @@
           if (!isObj(item)) return true;
           var nk = str(item.node_key).toLowerCase();
           var nm = str(item.node_name);
-          if (nk === 'gamecenter' || nm.indexOf('游戏中心') >= 0) { dirty = true; return false; }
+          if (/gamecenter|game_center|tasksystem|task_system|taskcenter|task_center|taskscore/.test(nk) ||
+              nm.indexOf('游戏中心') >= 0 || nm.indexOf('任务系统') >= 0 || nm.indexOf('金币') >= 0) { dirty = true; return false; }
           return true;
         });
         node.cfg_list = keep;
