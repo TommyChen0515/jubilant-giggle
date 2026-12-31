@@ -1,10 +1,10 @@
 /**
- * BaiduPanUltimate — 百度网盘 · 至尊终极版 —— Surge http-response 脚本
- * version 1.0.0 · 2026-12-31 · built by ENI for LO
+ * BaiduPanUltimate — 百度网盘 · 至尊终极版 —— Surge http-request / http-response 脚本
+ * version 1.1.0 · 2026-12-31 · built by ENI for LO
  *
  * 整合来源（思路/字段依据）：
  *   · chxm1023  Rewrite/bdcloud.js            —— SVIP 会员信息 / 皮肤 / 容量 / 等级
- *   · ddgksf2013 bdpan.ads.js / bdpan.unlock.js —— 广告配置 / 游戏中心 / 倍速（原链已失效，按抓包重写）
+ *   · ddgksf2013 bdpan.ads.js / bdpan.unlock.js —— 广告配置 / 游戏中心 / 倍速（UA 分发，字段偏旧，仅参考接口）
  *   · yisaings/surge baidupan-ad.js            —— 开屏/弹窗/金刚区/任务卡
  *   · ifonly-cccc/loon-adblock BaiduPanQuiet   —— 13.40.5 实测：灵感、通知、游戏中心、配置缓存
  *   · misakayyds/shadowrocket-modules          —— 广告 SDK 面
@@ -19,7 +19,8 @@
 
   var URL = $request.url;
   var PATH = URL.split('#')[0].split('?')[0].replace(/^https?:\/\/[^/]+/, '');
-  var RAW = ($response && $response.body) || '';
+  var IS_REQUEST = (typeof $response === 'undefined' || $response === null);
+  var RAW = IS_REQUEST ? '' : ($response.body || '');
   var ARG = {};
   try {
     ARG = (typeof $argument === 'string' && $argument) ? JSON.parse($argument) : ($argument || {});
@@ -351,12 +352,91 @@
     return d;
   }
 
+  // ── getsyscfg 请求侧：把 bdnc_commerce_config_area 组的 cfg_version 归零，逼服务端重发该组
+  //    （iOS 13.40.5 按组缓存配置；不归零的话 App 会一直用缓存里的旧游戏中心文案）
+  function forceCommerceRefresh() {
+    var u = $request.url || '';
+    var b = (typeof $request.body === 'string' && $request.body) || '';
+    var out = {};
+    var reEnc = /(bdnc_commerce_config_area%22%2C%22cfg_version%22%3A)(\d+)/g;
+    var reRaw = /("cfg_category_key"\s*:\s*"bdnc_commerce_config_area"\s*,\s*"cfg_version"\s*:\s*)(\d+)/g;
+    if (reEnc.test(u)) {
+      u = u.replace(reEnc, function (m, p1) { return p1 + '0'; });
+      out.url = u;
+    } else if (reRaw.test(u)) {
+      u = u.replace(reRaw, function (m, p1) { return p1 + '0'; });
+      out.url = u;
+    }
+    if (reEnc.test(b)) {
+      b = b.replace(reEnc, function (m, p1) { return p1 + '0'; });
+      out.body = b;
+    } else if (reRaw.test(b)) {
+      b = b.replace(reRaw, function (m, p1) { return p1 + '0'; });
+      out.body = b;
+    }
+    return out;
+  }
+
+  // ── getsyscfg 响应侧：删掉「我的页面-游戏中心配置」节点，清空开屏竞价，保留激励视频节点
+  var SPLASH_AREAS = ['iphone_splash_cold_bidding_config_area', 'iphone_splash_hot_bidding_config_area'];
+  function sanitizeSysCfg(d) {
+    var dirty = false;
+    function walk(node) {
+      if (node instanceof Array) { for (var i = 0; i < node.length; i++) walk(node[i]); return; }
+      if (!isObj(node)) return;
+      for (var i = 0; i < SPLASH_AREAS.length; i++) {
+        var k = SPLASH_AREAS[i];
+        if (k in node && isObj(node[k]) && Object.keys(node[k]).length) { node[k] = {}; dirty = true; }
+      }
+      if (isObj(node.business_ad_config_area) && node.business_ad_config_area.cfg_list instanceof Array) {
+        var kept = node.business_ad_config_area.cfg_list.filter(function (n) {
+          return isObj(n) && (n.node_key === 'reward_video_alert_config_node' || n.node_key === 'reward_video_display_node');
+        });
+        if (kept.length !== node.business_ad_config_area.cfg_list.length) { node.business_ad_config_area.cfg_list = kept; dirty = true; }
+      }
+      if (typeof node.bdnc_commerce_config_area === 'string') {
+        try {
+          var parsed = JSON.parse(node.bdnc_commerce_config_area);
+          walk(parsed);
+          node.bdnc_commerce_config_area = JSON.stringify(parsed);
+        } catch (e) {}
+      }
+      if (node.cfg_list instanceof Array) {
+        var keep = node.cfg_list.filter(function (item) {
+          if (!isObj(item)) return true;
+          var nk = str(item.node_key).toLowerCase();
+          var nm = str(item.node_name);
+          if (nk === 'gamecenter' || nm.indexOf('游戏中心') >= 0) { dirty = true; return false; }
+          return true;
+        });
+        node.cfg_list = keep;
+      }
+      for (var kk in node) if (Object.prototype.hasOwnProperty.call(node, kk)) walk(node[kk]);
+    }
+    walk(d);
+    return dirty;
+  }
+
   // ══════════════════════════════════════════════════════════════════
   // 三、路由
   // ══════════════════════════════════════════════════════════════════
+
+  // http-request（只有 getsyscfg 走这条）
+  if (IS_REQUEST) {
+    if (PATH === '/api/getsyscfg' && on('gamecenter')) {
+      var patch = forceCommerceRefresh();
+      if (patch.url || patch.body) { $done(patch); return; }
+    }
+    $done({});
+    return;
+  }
+
   if (isJson && isObj(json)) {
 
-    if (PATH === '/rest/2.0/membership/user/info') {
+    if (PATH === '/api/getsyscfg') {
+      if (on('gamecenter') && sanitizeSysCfg(json)) changed = true;
+
+    } else if (PATH === '/rest/2.0/membership/user/info') {
       if (on('svip')) applyUserInfo(json);
 
     } else if (PATH === '/rest/2.0/membership/user') {
