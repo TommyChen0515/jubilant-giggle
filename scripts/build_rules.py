@@ -2,7 +2,7 @@
 """Fetch public filters and build the repository's Surge subscriptions.
 
 Run from the repository root: python3 scripts/build_rules.py --fetch
-Without --fetch, use the thirteen snapshots already in cache/.
+Without --fetch, reuse the snapshots already in cache/.
 """
 
 import argparse
@@ -25,31 +25,51 @@ MITM = "adblock_sukka_complement_mitm.sgmodule"
 
 SUKKA_MIRRORS = ("https://ruleset.skk.moe/List", "https://ruleset-mirror.skk.moe/List",
                  "https://cdn.jsdelivr.net/gh/SukkaLab/ruleset.skk.moe@master/List")
+HAGEZI_MIRRORS = ("https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard",
+                  "https://hagezi-mirror.dnsbunker.org/wildcard",
+                  "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard")
+
+
+def hagezi(name, minimum):
+    return (f"hagezi_{name}.txt" if name != "ultimate" else "hagezi.txt", "wildcard", minimum,
+            tuple(f"{base}/{name}-onlydomains.txt" for base in HAGEZI_MIRRORS))
+
+
 SOURCES = (
-    ("hagezi.txt", "wildcard", 100000, (
-        "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/ultimate-onlydomains.txt",
-        "https://hagezi-mirror.dnsbunker.org/wildcard/ultimate-onlydomains.txt",
-        "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/ultimate-onlydomains.txt",
-    )),
-    # blackmatrix7/ios_rule_script is archived; its last snapshot stays for the tail it alone covers.
-    ("blackmatrix.list", "rule", 100000, (
-        "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Surge/Advertising/Advertising_All.list",
-        "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Surge/Advertising/Advertising_All.list",
+    # HaGeZi: Ultimate is the base; TIF, DynDNS, Hoster and URL Shortener extend it.
+    hagezi("ultimate", 250000),
+    hagezi("tif", 800000),
+    hagezi("dyndns", 1200),
+    hagezi("hoster", 800),
+    hagezi("urlshortener", 5000),
+    # OISD big, in its native Surge rule syntax.
+    ("oisd_big_surge.list", "rule", 150000, (
+        "https://dl.oisd.nl/oisd_big_surge.list",
     )),
     ("mickeu.list", "rule", 100000, (
         "https://raw.githubusercontent.com/mickeu/surge/refs/heads/main/Rulesets/Ad-15w.list",
         "https://cdn.jsdelivr.net/gh/mickeu/surge@main/Rulesets/Ad-15w.list",
     )),
-    ("heidai.txt", "domain", 30000, (
-        "https://github.com/217heidai/adblockfilters/releases/download/rule/adblocksurge.list",
-        "https://gh-proxy.com/https://github.com/217heidai/adblockfilters/releases/download/rule/adblocksurge.list",
-        "https://ghfast.top/https://github.com/217heidai/adblockfilters/releases/download/rule/adblocksurge.list",
+    # 217heidai: rebuilt every 8 hours from AdGuard / EasyList / AdRules / oisd and more.
+    ("heidai.txt", "domain", 150000, (
+        "https://raw.githubusercontent.com/217heidai/adblockfilters/dist/adblocksurge.list",
+        "https://cdn.jsdelivr.net/gh/217heidai/adblockfilters@dist/adblocksurge.list",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/217heidai/adblockfilters/dist/adblocksurge.list",
     )),
-    ("magicrule_advertising.list", "rule", 200000, (
-        "https://magicrule.pages.dev/data/_shared/artifacts/Advertising_rules_92f7f17d8451b74a.list",
+    # Chinese filters: anti-AD (中文区命中率), AWAvenue 秋风广告规则, Cats-Team AdRules.
+    ("antiad.list", "rule", 80000, (
+        "https://raw.githubusercontent.com/privacy-protection-tools/anti-AD/master/anti-ad-surge.txt",
+        "https://anti-ad.net/surge.txt",
+        "https://cdn.jsdelivr.net/gh/privacy-protection-tools/anti-AD@master/anti-ad-surge.txt",
     )),
-    ("magicrule_privacy.list", "rule", 30000, (
-        "https://magicrule.pages.dev/data/_shared/artifacts/Privacy_rules_d4203291780c2be4.list",
+    ("awavenue.list", "rule", 500, (
+        "https://raw.githubusercontent.com/TG-Twilight/AWAvenue-Ads-Rule/main/Filters/AWAvenue-Ads-Rule-Surge-RULE-SET.list",
+        "https://cdn.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/Filters/AWAvenue-Ads-Rule-Surge-RULE-SET.list",
+    )),
+    ("adrules.list", "rule", 150000, (
+        "https://raw.githubusercontent.com/Cats-Team/AdRules/main/adrules-surge.conf",
+        "https://gp.adrules.top/adrules_surge.conf",
+        "https://cdn.jsdelivr.net/gh/Cats-Team/AdRules@main/adrules-surge.conf",
     )),
 ) + tuple(
     (name, kind, minimum, tuple(f"{url}/{path}.conf" for url in SUKKA_MIRRORS))
@@ -63,10 +83,6 @@ SOURCES = (
         ("sukka_ip_reject.conf", "rule", 100, "ip/reject"),
     )
 )
-
-# Cloudflare occasionally rate limits the MagicRule host for plan quota reasons;
-# fall back to its cached snapshot instead of failing the whole build.
-SOFT_SOURCES = {"magicrule_advertising.list", "magicrule_privacy.list"}
 
 # Frozen entries from the retired supplement, previously tracked in this repo.
 # https://github.com/TommyChen0515/jubilant-giggle/blob/e2da428f5c2c873ddcc0ad96b4008fec24144b78/cache/mickeu.list
@@ -293,14 +309,34 @@ def fetch(directory, spec):
 
 
 def fetch_or_cache(directory, spec):
+    """Fetch one upstream; any fetch problem falls back to its cached snapshot.
+
+    A snapshot that suddenly loses more than half of its rules is also refused
+    in favour of the cache, so an upstream accident cannot silently wipe
+    coverage. The build only stops when there is no cached snapshot to fall
+    back to at all.
+    """
+    name, kind, minimum, _ = spec
+    cached = None
+    if (CACHE / name).is_file():
+        try:
+            cached = read_filter(CACHE / name, kind, minimum)
+        except (ValueError, re.error):
+            cached = None
     try:
-        return fetch(directory, spec)
-    except ValueError:
-        name, kind, minimum, _ = spec
-        if name not in SOFT_SOURCES or not (CACHE / name).is_file():
+        result = fetch(directory, spec)
+    except ValueError as exc:
+        if cached is None:
             raise
-        print(f"warning: {name}: all sources failed; reusing the cached snapshot", flush=True)
-        return read_filter(CACHE / name, kind, minimum)
+        print(f"warning: {name}: fetch failed, reusing the cached snapshot\n{exc}", flush=True)
+        (directory / name).write_bytes((CACHE / name).read_bytes())
+        return cached
+    if cached is not None and len(result[0]) * 2 < len(cached[0]):
+        print(f"warning: {name}: snapshot shrank from {len(cached[0]):,} to {len(result[0]):,} rules; "
+              "reusing the cached snapshot", flush=True)
+        (directory / name).write_bytes((CACHE / name).read_bytes())
+        return cached
+    return result
 
 
 def covers_suffix(host, suffixes):
@@ -463,10 +499,10 @@ def write(path, text):
     return True
 
 
-def subscription(title, format_name, name, rows, note="", version=""):
+def subscription(title, format_name, name, rows, note="", version="", usage="REJECT"):
     base = os.environ.get("RAW_BASE", "").rstrip("/")
     url = f"{base}/{name}" if base else name
-    lines = [f"# {title}", f"# Usage: {format_name},{url},REJECT"]
+    lines = [f"# {title}", f"# Usage: {format_name},{url},{usage}"]
     if version:
         lines.append(f"# Upstream version: {version}")
     if note:
@@ -489,15 +525,16 @@ def rule_rows(rules):
 def build(directory, snapshots):
     for (name, *_), (rules, rows) in zip(SOURCES, snapshots, strict=True):
         print(f"{name}: {rows:,} rows, {len(rules):,} normalized rules", flush=True)
-    hagezi, blackmatrix, mickeu, heidai, magicrule_advertising, magicrule_privacy, *sukka = (
-        rules for rules, _ in snapshots)
+    by_name = {spec[0]: result for spec, result in zip(SOURCES, snapshots, strict=True)}
+    hagezi = by_name["hagezi.txt"][0]
+    prior_rules = [result[0] for name, result in by_name.items() if name.startswith("sukka_")]
     local = [Path(p.strip()) for p in os.environ.get("DEDUPE_FILES", "Adblock_Supplement.list").split(",")
              if p.strip()]
     for path in local:
         if path.is_file():
             rules, rows = read_filter(path, "auto")
             print(f"{path}: {rows:,} rows for complement subtraction")
-            sukka.append(rules)
+            prior_rules.append(rules)
         else:
             print(f"Optional dedupe file missing: {path}")
 
@@ -523,14 +560,16 @@ def build(directory, snapshots):
     if omitted:
         print(f"{HAGEZI}: {omitted} IP or guarded rules require RULE-SET and appear in {MERGED} when applicable")
     legacy = {rule_line(line) for line in LEGACY_MICKEU}
-    merged = compact(hagezi | blackmatrix | mickeu | heidai | magicrule_advertising | magicrule_privacy | legacy)
-    prior = Coverage(set().union(*sukka))
+    merged = compact(set().union(legacy, *(result[0] for result in snapshots)))
+    prior = Coverage(set().union(*prior_rules))
     complement = {r for r in merged if not prior.covers(r)}
     removed = len(merged) - len(complement)
     merged = apply_exclusions(merged, excluded)
     complement = apply_exclusions(complement, excluded)
-    if len(merged) < 150000 or len(complement) < 40000:
+    if len(merged) < 800000 or len(complement) < 400000:
         raise ValueError(f"unexpected output counts: merged={len(merged)}, complement={len(complement)}")
+    if len(merged) > 4000000:
+        raise ValueError(f"unexpectedly large merged output: {len(merged):,} rules")
     main = {r for r in complement if r.prematch()}
     extra = complement - main
     hosts = literal_mitm_hosts(extra, excluded)
@@ -543,11 +582,14 @@ def build(directory, snapshots):
         HAGEZI: subscription("HaGeZi Ultimate for Surge", "DOMAIN-SET", HAGEZI, hagezi_rows,
                              "Wildcard-domain edition with local exclusions applied.", version),
         MERGED: subscription("Merged ad-block rules for Surge", "RULE-SET", MERGED, rule_rows(merged),
-                             "HaGeZi Ultimate + blackmatrix7 Advertising_All + mickeu Ad-15w + 217heidai + MagicRule Advertising/Privacy."),
+                             "HaGeZi Ultimate/TIF/DynDNS/Hoster/URLShortener + OISD big + 217heidai + "
+                             "mickeu Ad-15w + anti-AD + AWAvenue + AdRules + legacy."),
         MAIN: subscription("Complement to Sukka and local dedupe lists", "RULE-SET", MAIN, rule_rows(main),
-                           "Place after the Sukka and local sets used for subtraction."),
+                           "Pre-matching capable rows only; use after the Sukka and local sets used for subtraction.",
+                           usage="REJECT-NO-DROP,pre-matching,extended-matching,no-resolve"),
         EXTRA: subscription("Complement HTTP and other normal-phase rules", "RULE-SET", EXTRA, rule_rows(extra),
-                            "Load without pre-matching. HTTPS URL rules require MITM for their hosts."),
+                            "Load without pre-matching. HTTPS URL rules require MITM for their hosts.",
+                            usage="REJECT,no-resolve"),
         MITM: module if hosts else None,
     }
     # Every input and output is checked before updating generated files.
@@ -573,7 +615,7 @@ def main():
             return
         with TemporaryDirectory(prefix=".surge-inputs-", dir=".") as temp:
             directory = Path(temp)
-            with ThreadPoolExecutor(max_workers=4) as pool:
+            with ThreadPoolExecutor(max_workers=6) as pool:
                 snapshots = list(pool.map(lambda spec: fetch_or_cache(directory, spec), SOURCES))
             build(directory, snapshots)
             CACHE.mkdir(exist_ok=True)
