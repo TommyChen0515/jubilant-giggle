@@ -1,6 +1,0 @@
-#!name=AdBlock Complement (Sukka) - URL-REGEX MITM
-#!desc=Optional HTTPS inspection for fixed hosts in the complement URL rules.
-#!category=Ad Blocking
-
-[MITM]
-hostname = %APPEND% app.58.com, cdn-1rtb.caiyunapp.com, goblin.hupu.com, update.pan.baidu.com
